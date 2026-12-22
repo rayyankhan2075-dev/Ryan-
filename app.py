@@ -1,193 +1,182 @@
-import io
-import re
-import zipfile
-from pathlib import Path
-
+import io, json, re, zipfile
+from datetime import datetime
 import streamlit as st
-from PIL import Image
+from google import genai
+from google.genai import types
+from google.oauth2 import service_account
 
-st.set_page_config(page_title="RYAN IMAGE ORGANIZER", page_icon="🖼️", layout="wide")
-st.title("RYAN IMAGE ORGANIZER")
-st.caption("Match manually downloaded Google Flow images with their original prompts and export using the original 3-digit prompt numbers.")
+st.set_page_config(page_title="RYAN FLOW STUDIO", page_icon="🍌", layout="wide")
+st.title("🍌 RYAN FLOW STUDIO")
+st.caption("Image generation workspace powered by Google's Nano Banana 3.")
 
-st.subheader("1. Upload Flow images")
-images = st.file_uploader(
-    "Select all downloaded images",
-    type=["jpg", "jpeg", "png", "webp"],
-    accept_multiple_files=True,
-)
+def build_client():
+    project = ""
+    info = None
+    try:
+        project = st.secrets.get("gcp_project_id", "")
+        info = st.secrets.get("gcp_service_account", None)
+    except Exception:
+        pass
+    with st.sidebar:
+        st.header("Google Cloud connection")
+        project = st.text_input("Google Cloud Project ID", value=project, key="project_id")
+        pasted = st.text_area("Service-account JSON (private)", type="password", height=100,
+                              help="Or add credentials in Streamlit Settings > Secrets.")
+        connect = st.button("Connect to Nano Banana 3", use_container_width=True)
+    if pasted.strip():
+        try:
+            info = json.loads(pasted)
+        except Exception:
+            if connect: st.sidebar.error("Invalid JSON format.")
+            return None
+    if not info or not project:
+        return None
+    try:
+        creds = service_account.Credentials.from_service_account_info(
+            dict(info), scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        return genai.Client(vertexai=True, project=project, location="global", credentials=creds)
+    except Exception as exc:
+        if connect: st.sidebar.error(f"Connection failed: {exc}")
+        return None
 
-st.subheader("2. Paste original prompts")
-st.write("One prompt per line. Use the original prompt number, followed by | and the prompt text.")
-raw_prompts = st.text_area(
-    "Bulk prompts",
-    height=230,
-    placeholder="001 | First image prompt...\n012 | Second image prompt...\n223 | Third image prompt...",
-)
+client = build_client()
+with st.sidebar:
+    st.divider()
+    st.subheader("Generation settings")
+    ratio = st.selectbox("Aspect ratio", ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9"])
+    quality = st.selectbox("Resolution", ["1K", "2K", "4K"], index=1)
+    count = st.selectbox("Images per prompt", [1, 2, 3, 4])
+    st.caption("Model: gemini-nano-banana-3")
 
 def parse_prompts(raw):
-    prompts, errors, seen = [], [], set()
-    for line_number, line in enumerate(raw.splitlines(), start=1):
+    items = []
+    for line in raw.splitlines():
         line = line.strip()
-        if not line:
-            continue
-        match = re.match(r"^(\d{1,3})\s*(?:[|:;\-]\s*|\s+)(.+?)\s*$", line)
-        if not match:
-            errors.append(f"Line {line_number}: use '001 | prompt text' format.")
-            continue
-        number = f"{int(match.group(1)):03d}"
-        if number in seen:
-            errors.append(f"Duplicate prompt number: {number}.")
-            continue
-        seen.add(number)
-        prompts.append({"number": number, "prompt": match.group(2).strip()})
-    return prompts, errors
+        if not line: continue
+        m = re.match(r"^(?:(\d{1,4})\s*[|:.)-]\s*)?(.*)$", line)
+        text = (m.group(2) or "").strip()
+        if text: items.append({"number": m.group(1), "text": text})
+    return items
 
-prompts, errors = parse_prompts(raw_prompts)
-for error in errors:
-    st.error(error)
+def generate(prompt, ref_bytes=None, ref_mime="image/png"):
+    contents = [prompt]
+    if ref_bytes:
+        contents.append(types.Part.from_bytes(data=ref_bytes, mime_type=ref_mime))
+    cfg = types.GenerateContentConfig(
+        response_modalities=["IMAGE"],
+        image_config=types.ImageConfig(aspect_ratio=ratio, image_size=quality))
+    response = client.models.generate_content(
+        model="gemini-nano-banana-3", contents=contents, config=cfg)
+    for part in response.parts:
+        if getattr(part, "inline_data", None) is not None:
+            mime = part.inline_data.mime_type or "image/png"
+            return part.inline_data.data, ("jpg" if "jpeg" in mime else "png")
+    raise RuntimeError("Model returned no image. Check prompt and API access.")
 
-def meaningful_tokens(value):
-    words = re.findall(r"[a-z0-9]+", value.lower())
-    stop = {"the", "and", "with", "for", "from", "only", "that", "this", "are", "above", "below", "into", "each", "simple", "clean", "generic", "plain", "image", "scene", "motion"}
-    return {word for word in words if len(word) > 2 and word not in stop and not re.fullmatch(r"[a-f0-9]{6,}", word)}
+if "results" not in st.session_state: st.session_state.results = []
+if "ref_bytes" not in st.session_state: st.session_state.ref_bytes = None
+if "ref_mime" not in st.session_state: st.session_state.ref_mime = "image/png"
 
-def filename_prompt_score(filename, prompt_text):
-    name_tokens = meaningful_tokens(Path(filename).stem)
-    prompt_tokens = meaningful_tokens(prompt_text)
-    if not name_tokens or not prompt_tokens:
-        return 0.0
-    overlap = name_tokens & prompt_tokens
-    # Score how much of the meaningful filename is explained by the prompt.
-    coverage = len(overlap) / len(name_tokens)
-    # Small bonus for matching the overall phrase order.
-    phrase = re.sub(r"[^a-z0-9]+", " ", Path(filename).stem.lower()).strip()
-    prompt_flat = re.sub(r"[^a-z0-9]+", " ", prompt_text.lower())
-    phrase_words = [w for w in phrase.split() if len(w) > 2 and not re.fullmatch(r"[a-f0-9]{6,}", w)]
-    phrase_match = sum(1 for w in phrase_words if re.search(r"\\b" + re.escape(w) + r"\\b", prompt_flat))
-    phrase_coverage = phrase_match / max(1, len(phrase_words))
-    return round(coverage * 0.85 + phrase_coverage * 0.15, 3)
+tab1, tab2, tab3, tab4 = st.tabs(["🎨 Generator", "🖼️ Gallery", "🧍 Character Reference", "⚙️ Setup"])
+with tab3:
+    st.subheader("Character reference")
+    ref = st.file_uploader("Upload your RYAN character image", type=["png","jpg","jpeg","webp"])
+    if ref:
+        st.session_state.ref_bytes = ref.getvalue()
+        st.session_state.ref_mime = ref.type or "image/png"
+        st.image(ref, width=220)
+    else:
+        st.caption("Optional. Upload a reference to guide image generation.")
 
-if images and prompts and not errors:
-    st.subheader("3. Match each image to its original prompt")
-    st.info(
-        "App filename ke meaningful words ko prompt ke text se compare karke suggestions deti hai. "
-        "Har suggested match ko preview karke confirm karein. App upload order ko matching ka proof nahi samajhti."
-    )
-    prompt_by_number = {p["number"]: p for p in prompts}
+with tab1:
+    st.subheader("Single image")
+    prompt = st.text_area("Image prompt", height=150, placeholder="Paste your complete image prompt...")
+    if st.button("Generate image", type="primary", disabled=(client is None)):
+        if prompt.strip():
+            with st.spinner("Generating with Nano Banana 3..."):
+                try:
+                    data, ext = generate(prompt.strip(), st.session_state.ref_bytes, st.session_state.ref_mime)
+                    st.session_state.results.append({"number": None, "version": 1, "prompt": prompt.strip(),
+                        "data": data, "ext": ext, "created": datetime.now().isoformat(timespec="seconds")})
+                    st.success("Image generated!")
+                except Exception as e: st.error(f"Generation failed: {e}")
+        else: st.warning("Enter a prompt first.")
+    st.divider()
+    st.subheader("Bulk generation")
+    raw = st.text_area("One prompt per line", height=220,
+        placeholder="021 | First full prompt...\n022 | Second full prompt...\n023 | Third full prompt...")
+    queue = parse_prompts(raw)
+    st.caption(f"{len(queue)} prompt(s) ready")
+    if st.button("Generate all prompts", type="primary", disabled=(client is None or not queue)):
+        bar = st.progress(0)
+        status = st.empty()
+        total = len(queue) * count
+        done = 0
+        for p_idx, item in enumerate(queue, 1):
+            number = f"{int(item['number']):03d}" if item["number"] else f"{p_idx:03d}"
+            for version in range(1, count + 1):
+                status.write(f"Generating {number} · image {version}/{count}")
+                try:
+                    data, ext = generate(item["text"], st.session_state.ref_bytes, st.session_state.ref_mime)
+                    st.session_state.results.append({"number": number, "version": version, "prompt": item["text"],
+                        "data": data, "ext": ext, "created": datetime.now().isoformat(timespec="seconds")})
+                except Exception as e: st.error(f"{number} image {version}: {e}")
+                done += 1
+                bar.progress(done / total)
+        status.success("Bulk generation finished. Open Gallery.")
+    if client is None:
+        st.info("Connect Google Cloud credentials in the sidebar. Open Setup for instructions.")
 
-    # First reserve exact prompt numbers found in filenames.
-    suggestions = {}
-    reserved = set()
-    for index, image_file in enumerate(images):
-        found = None
-        for token in re.findall(r"(?<!\\d)(\\d{1,3})(?!\\d)", Path(image_file.name).stem):
-            candidate = f"{int(token):03d}"
-            if candidate in prompt_by_number and candidate not in reserved:
-                found = candidate
-                break
-        if found:
-            suggestions[index] = (found, 1.0, "Filename number")
+with tab2:
+    st.subheader("Generated image gallery")
+    if not st.session_state.results:
+        st.info("No generated images yet.")
+    for rev_idx, item in enumerate(reversed(st.session_state.results)):
+        idx = len(st.session_state.results) - rev_idx - 1
+        with st.container(border=True):
+            a, b = st.columns([1, 2])
+            with a: st.image(item["data"], use_container_width=True)
+            with b:
+                filename = f"{item['number'] or 'SINGLE'}_v{item['version']}.{item['ext']}"
+                st.markdown(f"**{filename}**")
+                st.write(item["prompt"])
+                st.download_button("Download image", data=item["data"], file_name=filename,
+                    mime=("image/jpeg" if item["ext"] == "jpg" else "image/png"), key=f"dl_{idx}")
+                if st.button("Regenerate this prompt", key=f"regen_{idx}", disabled=(client is None)):
+                    with st.spinner("Regenerating..."):
+                        try:
+                            data, ext = generate(item["prompt"], st.session_state.ref_bytes, st.session_state.ref_mime)
+                            st.session_state.results.append({**item, "data": data, "ext": ext, "version": item["version"] + 1,
+                                "created": datetime.now().isoformat(timespec="seconds")})
+                            st.rerun()
+                        except Exception as e: st.error(f"Regeneration failed: {e}")
+    if st.session_state.results:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            mapping = []
+            for i, item in enumerate(st.session_state.results, 1):
+                num = item["number"] or f"{i:03d}"
+                name = f"{num}_v{item['version']}.{item['ext']}"
+                z.writestr(name, item["data"])
+                mapping.append(f"{name}\n{item['prompt']}")
+            z.writestr("PROMPT-MAPPING.txt", "\n\n".join(mapping))
+        st.download_button("Download all images + prompts (ZIP)", buf.getvalue(),
+            file_name="RYAN-FLOW-STUDIO.zip", mime="application/zip", type="primary")
 
-    # Then globally rank remaining image/prompt pairs by filename-to-prompt wording.
-    candidates = []
-    for index, image_file in enumerate(images):
-        if index in suggestions:
-            continue
-        for prompt in prompts:
-            if prompt["number"] in reserved:
-                continue
-            score = filename_prompt_score(image_file.name, prompt["prompt"])
-            candidates.append((score, index, prompt["number"]))
-    used_images = set(suggestions)
-    for score, index, number in sorted(candidates, reverse=True):
-        if index not in used_images and number not in reserved and score > 0:
-            suggestions[index] = (number, score, "Filename words")
-            used_images.add(index)
-            reserved.add(number)
+with tab4:
+    st.subheader("One-time Google Cloud setup")
+    st.markdown("""
+1. Open Google Cloud Console and create or select a project.
+2. Enable billing and the Vertex AI API.
+3. Create a service account and grant it the Vertex AI User role.
+4. Create a JSON key and keep it private.
+5. Add the Project ID and service-account JSON in Streamlit App Settings > Secrets.
+6. Reload this app. You can also paste the JSON in the sidebar for a temporary session.
 
-    # Add exact-number suggestions to reserved set after semantic assignment.
-    for index, (number, score, method) in suggestions.items():
-        reserved.add(number)
+Required Streamlit Secrets:
+- gcp_project_id = your Google Cloud project ID
+- gcp_service_account = the full service-account JSON object
 
-    mapping = {}
-    for index, image_file in enumerate(images):
-        suggested, score, method = suggestions.get(index, (None, 0.0, "No reliable match"))
-        left, middle, right = st.columns([1.1, 1.8, 4])
-        with left:
-            st.image(image_file, use_container_width=True)
-        with middle:
-            st.write(f"**Image {index + 1}**")
-            st.caption(image_file.name)
-            if suggested:
-                st.caption(f"Suggested by {method} · match score {score:.0%}")
-            else:
-                st.warning("No confident filename match")
-        with right:
-            options = ["— Select prompt —"] + [p["number"] for p in prompts]
-            default_index = options.index(suggested) if suggested else 0
-            selected = st.selectbox(
-                "Confirm original prompt number",
-                options,
-                index=default_index,
-                key=f"pair_{index}_{image_file.name}",
-            )
-            if selected != "— Select prompt —":
-                mapping[index] = selected
-                st.caption(prompt_by_number[selected]["prompt"])
-        st.divider()
-
-    duplicate_numbers = len(set(mapping.values())) != len(mapping)
-    if duplicate_numbers:
-        st.error("A prompt number is assigned to more than one image. Each prompt number can be used once.")
-    if len(images) != len(prompts):
-        st.warning(f"You uploaded {len(images)} images and entered {len(prompts)} prompts. Only confirmed matches will be exported.")
-
-    if st.button("4. Create Final Output", type="primary", disabled=not mapping or duplicate_numbers):
-        st.session_state["final_mapping"] = mapping
-        st.session_state["final_images"] = images
-        st.session_state["final_prompts"] = prompts
-
-if "final_mapping" in st.session_state:
-    st.subheader("Final matched rows")
-    final_mapping = st.session_state["final_mapping"]
-    final_images = st.session_state["final_images"]
-    final_prompts = {p["number"]: p["prompt"] for p in st.session_state["final_prompts"]}
-
-    for index, number in sorted(final_mapping.items(), key=lambda item: int(item[1])):
-        image_col, prompt_col = st.columns([1, 4])
-        with image_col:
-            st.image(final_images[index], use_container_width=True)
-            st.write(f"**{number}.jpg**")
-        with prompt_col:
-            st.write(f"**Original Prompt {number}**")
-            st.write(final_prompts[number])
-        st.divider()
-
-    output = io.BytesIO()
-    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
-        prompt_index = []
-        for index, number in sorted(final_mapping.items(), key=lambda item: int(item[1])):
-            uploaded = final_images[index]
-            try:
-                converted = Image.open(io.BytesIO(uploaded.getvalue())).convert("RGB")
-                image_bytes = io.BytesIO()
-                converted.save(image_bytes, format="JPEG", quality=95)
-                archive.writestr(f"{number}.jpg", image_bytes.getvalue())
-            except Exception:
-                archive.writestr(f"{number}{Path(uploaded.name).suffix.lower()}", uploaded.getvalue())
-            prompt_index.append(f"{number} | {final_prompts[number]}")
-        archive.writestr("PROMPT-MATCHING.txt", "\n\n".join(prompt_index))
-
-    st.download_button(
-        "Download Final Images ZIP",
-        data=output.getvalue(),
-        file_name="RYAN-FINAL-IMAGES.zip",
-        mime="application/zip",
-        type="primary",
-    )
-
-st.caption(
-    "Important: App image ke pixels se original prompt khud identify nahi kar sakti. "
-    "Filename number ya upload order se suggestion deti hai. Final output se pehle matching verify karein."
-)
+Never commit private keys to GitHub. API usage may incur Google Cloud charges; check pricing before bulk generation.
+""")
+    st.markdown("[Official Nano Banana 3 documentation](https://docs.cloud.google.com/gemini/platform/models/gemini/nano-banana-3)")
