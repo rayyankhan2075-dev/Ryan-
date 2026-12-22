@@ -47,47 +47,92 @@ prompts, errors = parse_prompts(raw_prompts)
 for error in errors:
     st.error(error)
 
+def meaningful_tokens(value):
+    words = re.findall(r"[a-z0-9]+", value.lower())
+    stop = {"the", "and", "with", "for", "from", "only", "that", "this", "are", "above", "below", "into", "each", "simple", "clean", "generic", "plain", "image", "scene", "motion"}
+    return {word for word in words if len(word) > 2 and word not in stop and not re.fullmatch(r"[a-f0-9]{6,}", word)}
+
+def filename_prompt_score(filename, prompt_text):
+    name_tokens = meaningful_tokens(Path(filename).stem)
+    prompt_tokens = meaningful_tokens(prompt_text)
+    if not name_tokens or not prompt_tokens:
+        return 0.0
+    overlap = name_tokens & prompt_tokens
+    # Score how much of the meaningful filename is explained by the prompt.
+    coverage = len(overlap) / len(name_tokens)
+    # Small bonus for matching the overall phrase order.
+    phrase = re.sub(r"[^a-z0-9]+", " ", Path(filename).stem.lower()).strip()
+    prompt_flat = re.sub(r"[^a-z0-9]+", " ", prompt_text.lower())
+    phrase_words = [w for w in phrase.split() if len(w) > 2 and not re.fullmatch(r"[a-f0-9]{6,}", w)]
+    phrase_match = sum(1 for w in phrase_words if re.search(r"\\b" + re.escape(w) + r"\\b", prompt_flat))
+    phrase_coverage = phrase_match / max(1, len(phrase_words))
+    return round(coverage * 0.85 + phrase_coverage * 0.15, 3)
+
 if images and prompts and not errors:
-    st.subheader("3. Match each image to its real prompt")
+    st.subheader("3. Match each image to its original prompt")
     st.info(
-        "App pehle image filename mein prompt number dhoondti hai. "
-        "Agar number nahi milta, upload order se suggestion deti hai. "
-        "Har pairing ko export se pehle check karna zaroori hai."
+        "App filename ke meaningful words ko prompt ke text se compare karke suggestions deti hai. "
+        "Har suggested match ko preview karke confirm karein. App upload order ko matching ka proof nahi samajhti."
     )
     prompt_by_number = {p["number"]: p for p in prompts}
-    used_suggestions = set()
-    mapping = {}
 
+    # First reserve exact prompt numbers found in filenames.
+    suggestions = {}
+    reserved = set()
     for index, image_file in enumerate(images):
-        filename_numbers = re.findall(r"(?<!\d)(\d{1,3})(?!\d)", Path(image_file.name).stem)
-        suggested = None
-        for token in filename_numbers:
+        found = None
+        for token in re.findall(r"(?<!\\d)(\\d{1,3})(?!\\d)", Path(image_file.name).stem):
             candidate = f"{int(token):03d}"
-            if candidate in prompt_by_number and candidate not in used_suggestions:
-                suggested = candidate
+            if candidate in prompt_by_number and candidate not in reserved:
+                found = candidate
                 break
-        if suggested is None:
-            suggested = next(
-                (p["number"] for p in prompts if p["number"] not in used_suggestions),
-                prompts[min(index, len(prompts) - 1)]["number"],
-            )
-        used_suggestions.add(suggested)
+        if found:
+            suggestions[index] = (found, 1.0, "Filename number")
 
+    # Then globally rank remaining image/prompt pairs by filename-to-prompt wording.
+    candidates = []
+    for index, image_file in enumerate(images):
+        if index in suggestions:
+            continue
+        for prompt in prompts:
+            if prompt["number"] in reserved:
+                continue
+            score = filename_prompt_score(image_file.name, prompt["prompt"])
+            candidates.append((score, index, prompt["number"]))
+    used_images = set(suggestions)
+    for score, index, number in sorted(candidates, reverse=True):
+        if index not in used_images and number not in reserved and score > 0:
+            suggestions[index] = (number, score, "Filename words")
+            used_images.add(index)
+            reserved.add(number)
+
+    # Add exact-number suggestions to reserved set after semantic assignment.
+    for index, (number, score, method) in suggestions.items():
+        reserved.add(number)
+
+    mapping = {}
+    for index, image_file in enumerate(images):
+        suggested, score, method = suggestions.get(index, (None, 0.0, "No reliable match"))
         left, middle, right = st.columns([1.1, 1.8, 4])
         with left:
             st.image(image_file, use_container_width=True)
         with middle:
             st.write(f"**Image {index + 1}**")
             st.caption(image_file.name)
+            if suggested:
+                st.caption(f"Suggested by {method} · match score {score:.0%}")
+            else:
+                st.warning("No confident filename match")
         with right:
-            options = ["— Do not export —"] + [p["number"] for p in prompts]
+            options = ["— Select prompt —"] + [p["number"] for p in prompts]
+            default_index = options.index(suggested) if suggested else 0
             selected = st.selectbox(
-                "Original prompt number",
+                "Confirm original prompt number",
                 options,
-                index=options.index(suggested),
+                index=default_index,
                 key=f"pair_{index}_{image_file.name}",
             )
-            if selected != "— Do not export —":
+            if selected != "— Select prompt —":
                 mapping[index] = selected
                 st.caption(prompt_by_number[selected]["prompt"])
         st.divider()
@@ -96,7 +141,7 @@ if images and prompts and not errors:
     if duplicate_numbers:
         st.error("A prompt number is assigned to more than one image. Each prompt number can be used once.")
     if len(images) != len(prompts):
-        st.warning(f"You uploaded {len(images)} images and entered {len(prompts)} prompts. Only matched images will be exported.")
+        st.warning(f"You uploaded {len(images)} images and entered {len(prompts)} prompts. Only confirmed matches will be exported.")
 
     if st.button("4. Create Final Output", type="primary", disabled=not mapping or duplicate_numbers):
         st.session_state["final_mapping"] = mapping
