@@ -1,21 +1,16 @@
-# RYAN IMAGE ORGANIZER
+# RYAN FLOW STUDIO
 
-A Streamlit app for pairing manually downloaded Google Flow images with their original numbered prompts.
+Streamlit image-generation workspace using Google's Nano Banana 3 through Vertex AI.
 
-## Run locally
-```bash
-pip install -r requirements.txt
-streamlit run app.py
-```
+Features: single prompt generation, bulk prompts, aspect ratio and resolution controls, optional character reference, gallery, regenerate, individual downloads, and ZIP export with prompt mapping.
 
-## How to use
-1. Upload all manually downloaded Google Flow images.
-2. Paste one original prompt per line, for example: `001 | Your prompt text`.
-3. Check each suggested image-to-prompt match and change it if needed.
-4. Click **Create Final Output**.
-5. Download the ZIP. Images use the prompt's original 3-digit number, such as `001.jpg`, `012.jpg`, and `223.jpg`.
+## Setup
+1. Create a Google Cloud project.
+2. Enable billing and Vertex AI API.
+3. Create a service account with Vertex AI User role and download its JSON key.
+4. Add gcp_project_id and gcp_service_account to Streamlit Secrets.
+5. Deploy app.py.
 
-The ZIP also contains `PROMPT-MATCHING.txt` with the exact prompt assigned to each image.
+Never commit service-account keys to GitHub. Nano Banana 3 model ID: gemini-nano-banana-3. Location: global. Usage may incur charges.
 
-## Matching limitation
-An image file does not normally contain the prompt that created it. The app suggests matches from numbers in filenames; if there is no number, it uses upload order as a suggestion. Review every pairing before export.
+Run locally: pip install -r requirements.txt && streamlit run app.py
